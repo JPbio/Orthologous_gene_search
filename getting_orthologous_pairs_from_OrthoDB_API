@@ -1,0 +1,161 @@
+###############################################################################
+# Goal
+# ----
+# Build a 2-column ortholog mapping table between:
+#   Bombus terrestris  -> NCBI GeneID (numeric; corresponds to LOC#########)
+#   Drosophila melanogaster -> FlyBase FBgn########
+#
+# Final output:
+#   bombus_geneid_vs_dmel_fbgn.tsv
+#
+# Data sources:
+#   1) OrthoDB v12 API: ortholog pairs between the two species
+#   2) OrthoDB v12 data dump: gene_xrefs table to map OrthoDB gene IDs -> GeneID / FBgn
+#
+# NOTE ON "LCA MODE":
+#   The API call below DOES NOT specify a clade/level.
+#   OrthoDB therefore returns orthologs computed at the *LCA* (Lowest Common Ancestor)
+#   between the two species (default behavior). :contentReference[oaicite:1]{index=1}
+###############################################################################
+
+set -euo pipefail
+
+# ---- prerequisites ----
+# You need: curl, gzip/zgrep, awk, sort, join, jq
+# (jq is used to parse the JSON returned by the OrthoDB API)
+
+# ---- make a working directory ----
+mkdir -p orthodb_bt_vs_dmel
+cd orthodb_bt_vs_dmel
+
+###############################################################################
+# Step 1) Download required OrthoDB file(s)
+# ---------------------------------------
+# We only need the gene cross-references to map OrthoDB gene IDs to:
+#   - Bombus: NCBI GeneID ("NCBIgid" in OrthoDB)
+#   - Dmel:  FlyBase gene id (FBgn...) in OrthoDB xrefs
+#
+# From the OrthoDB v12 dump (odb12v2_*.tab.gz):
+#   - odb12v2_gene_xrefs.tab.gz  (required)
+###############################################################################
+
+# Put the correct URL/path for the OrthoDB dump file you downloaded.
+# If you already downloaded it elsewhere, just symlink or copy it here.
+#
+# Example (if you have it locally already):
+#   cp /path/to/odb12v2_gene_xrefs.tab.gz .
+#
+# If you want to download it by URL, replace <URL> below:
+#   curl -L "<URL>/odb12v2_gene_xrefs.tab.gz" -o odb12v2_gene_xrefs.tab.gz
+#
+# For now we assume it exists in this folder:
+ls -lh odb12v2_gene_xrefs.tab.gz
+
+###############################################################################
+# Step 2) Fetch Bombus <-> Dmel orthology pairs from OrthoDB API (LCA default)
+# ---------------------------------------------------------------------------
+# OrthoDB species/organism IDs are "taxid_version".
+#   Bombus terrestris taxid = 30195  => organism id typically 30195_0
+#   Drosophila melanogaster taxid = 7227 => organism id typically 7227_0
+#
+# This call returns orthologs between these two organisms.
+# Since we do NOT specify clade/level, OrthoDB defaults to the LCA level. :contentReference[oaicite:2]{index=2}
+###############################################################################
+
+curl -L \
+  "https://data.orthodb.org/v12/orthologs?species=30195_0&species2=7227_0" \
+  -o bt_vs_dmel.json
+
+# quick sanity checks
+jq 'keys' bt_vs_dmel.json        # should show ["data","status"]
+jq '.status' bt_vs_dmel.json     # should be "ok"
+jq '.data[0]' bt_vs_dmel.json    # inspect first pair
+
+###############################################################################
+# Step 3) Convert API JSON into a simple 2-column OrthoDB gene-pair table
+# ----------------------------------------------------------------------
+# The API response you observed contains, per record, two objects with .param:
+#   [
+#     {"id": "...", "param": "30195_0:...."},
+#     {"id": "...", "param": "7227_0:...."}
+#   ]
+#
+# We extract just the OrthoDB gene IDs:
+#   Bombus_ODB_gene   Dmel_ODB_gene
+###############################################################################
+
+jq -r '.data[] | [.[] | .param] | @tsv' bt_vs_dmel.json \
+  > bt_vs_dmel_pairs_odb.tsv
+
+# sanity
+head bt_vs_dmel_pairs_odb.tsv
+# expected example line:
+#   30195_0:002874    7227_0:003351
+
+###############################################################################
+# Step 4) Build "Bombus-only" and "Dmel-only" mapping files from gene_xrefs
+# ------------------------------------------------------------------------
+# OrthoDB gene_xrefs has (gene_id, external_id, external_db_name) among others.
+#
+# For Bombus GeneID mapping, OrthoDB uses:
+#   external_db_name = NCBIgid
+# and the external_id is numeric, e.g. 100647036 (corresponding to LOC100647036)
+#
+# For Dmel, we want FlyBase gene IDs:
+#   external_id starts with FBgn
+#
+# IMPORTANT FILTERS:
+#   Bombus terrestris: OrthoDB gene ids start with 30195_...
+#   D. melanogaster:   OrthoDB gene ids start with 7227_...
+#   (we keep ALL suffixes: 7227_0, 7227_1, etc.)
+###############################################################################
+
+# Bombus: OrthoDB_gene -> NCBI GeneID
+zgrep -F "NCBIgid" odb12v2_gene_xrefs.tab.gz \
+  | awk 'BEGIN{FS=OFS="\t"} $1 ~ /^30195_/ {print $1,$2}' \
+  > odb_to_geneid_bombus.tsv
+
+# Dmel: OrthoDB_gene -> FBgn
+zgrep -F "FBgn" odb12v2_gene_xrefs.tab.gz \
+  | awk 'BEGIN{FS=OFS="\t"} $1 ~ /^7227_/ {print $1,$2}' \
+  > odb_to_fbgn_dmel.tsv
+
+# sanity
+head odb_to_geneid_bombus.tsv
+head odb_to_fbgn_dmel.tsv
+
+###############################################################################
+# Step 5) Join everything to produce the final table:
+#         Bombus_GeneID   Dmel_FBgn
+# ---------------------------------------------------------------------------
+# We bridge via bt_vs_dmel_pairs_odb.tsv:
+#   Bombus_ODB_gene --(map)--> Bombus GeneID
+#   Dmel_ODB_gene   --(map)--> Dmel FBgn
+###############################################################################
+
+# 5a) Attach Bombus GeneID to each pair
+join -t $'\t' -1 1 -2 1 \
+  <(sort -k1,1 bt_vs_dmel_pairs_odb.tsv) \
+  <(sort -k1,1 odb_to_geneid_bombus.tsv) \
+| awk 'BEGIN{OFS="\t"}{print $2,$1}' \
+> tmp_bt_geneid__dmel_odb.tsv
+# now columns are:
+#   Bombus_GeneID   Dmel_ODB_gene
+
+# 5b) Attach Dmel FBgn
+join -t $'\t' -1 2 -2 1 \
+  <(sort -k2,2 tmp_bt_geneid__dmel_odb.tsv) \
+  <(sort -k1,1 odb_to_fbgn_dmel.tsv) \
+| awk 'BEGIN{OFS="\t"}{print $1,$3}' \
+| sort -u \
+> bombus_geneid_vs_dmel_fbgn.tsv
+
+# final sanity
+head bombus_geneid_vs_dmel_fbgn.tsv
+wc -l bombus_geneid_vs_dmel_fbgn.tsv
+
+###############################################################################
+# Step 6) Test a specific Bombus gene (example: GeneID 100647036)
+###############################################################################
+
+grep -w "100647036" bombus_geneid_vs_dmel_fbgn.tsv || true
